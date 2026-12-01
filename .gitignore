@@ -25,3 +25,7 @@ startup.sh
 .check_out.txt
 
 scripts/figures/*
+
+# compiled programs
+scripts/VerifyOutput
+scripts/findEntryExitPoint
