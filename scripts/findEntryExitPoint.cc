@@ -115,8 +115,13 @@ struct Prism {
     }
 };
 
+constexpr float UNDEFINED_COS = -2.0f;  // cos_theta when no face was crossed
+
 struct Point {
     float x = 0, y = 0, z = 0, t = 0;
+    float dx = 0, dy = 0, dz = 0;  // unit momentum direction
+    float ke = 0;                  // kinetic energy [MeV]
+    float cos_theta = UNDEFINED_COS;
     int face = -1;
 };
 
@@ -134,6 +139,8 @@ struct EventResult {
     int first_step = std::numeric_limits<int>::max();
     int last_step = std::numeric_limits<int>::min();
     Point start, end;  // fallbacks: track start and end positions
+
+    double length_inside = 0.0;  // true path length inside the prism [cm]
 };
 
 // Crossings found in a single step.
@@ -141,7 +148,29 @@ struct StepCrossings {
     bool entry = false, exit = false;
     double t_entry = 0, t_exit = 0;
     int face_entry = -1, face_exit = -1;
+    // Part of the step inside the prism: [t_in, t_out] if overlap.
+    bool overlap = false;
+    double t_in = 0, t_out = 0;
+    double inside_fraction() const { return overlap ? t_out - t_in : 0.0; }
 };
+
+// Normalised linear interpolation of two directions.
+Vec3 interpolate_direction(const Vec3& d0, const Vec3& d1, double t) {
+    Vec3 d = lerp(d0, d1, t);
+    const double norm = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (norm > 0) { d.x /= norm; d.y /= norm; d.z /= norm; }
+    return d;
+}
+
+// Cosine of the angle between direction d and the normal of the crossed face,
+// signed so that a particle crossing the face (inwards for an entry, outwards
+// for an exit) gives a positive value: 1 = perpendicular, 0 = grazing.
+float crossing_cos_theta(const Prism& prism, int face, const Vec3& d, bool is_entry) {
+    if (face < 0) return UNDEFINED_COS;
+    const Vec3& n = prism.normal[face];
+    const double c = n.x * d.x + n.y * d.y + n.z * d.z;
+    return static_cast<float>(is_entry ? -c : c);
+}
 
 StepCrossings find_crossings(const Prism& prism, const Vec3& p0, const Vec3& p1,
                              bool first_step_of_track) {
@@ -149,6 +178,9 @@ StepCrossings find_crossings(const Prism& prism, const Vec3& p0, const Vec3& p1,
     double t_in, t_out;
     int face_in, face_out;
     if (!prism.clip(p0, p1, t_in, t_out, face_in, face_out)) return c;
+    c.overlap = true;
+    c.t_in = t_in;
+    c.t_out = t_out;
 
     const bool in0 = prism.contains(p0);
     const bool in1 = prism.contains(p1);
@@ -282,6 +314,35 @@ int run_selftest(const Prism& prism) {
               c3.entry && !c3.exit && !c4.entry && !c4.exit);
     }
 
+    {   // Incidence angle along z: perpendicular to both faces.
+        const Vec3 p0{0, 0, -500}, p1{0, 0, 500}, d{0, 0, 1};
+        auto c = find_crossings(prism, p0, p1, true);
+        check("z axis: entry and exit cos_theta = 1",
+              near(crossing_cos_theta(prism, c.face_entry, d, true), 1.0, 1e-6) &&
+                  near(crossing_cos_theta(prism, c.face_exit, d, false), 1.0, 1e-6));
+        check("z axis: inside length = 2a",
+              near(c.inside_fraction() * 1000.0, 2 * a, 1e-6));
+        check("no face crossed: cos_theta undefined",
+              crossing_cos_theta(prism, -1, d, true) == UNDEFINED_COS);
+    }
+    {   // Moving along +z but leaving through face 1 (normal rotated by pi/16 ... 2pi/16):
+        // a line at large x leaves through the neighbouring face.
+        const Vec3 p0{70, 0, 0}, p1{70, 0, 500}, d{0, 0, 1};
+        auto c = find_crossings(prism, p0, p1, false);
+        check("exit through neighbouring face: cos_theta = cos(2pi/16)",
+              c.exit && c.face_exit == 1 &&
+                  near(crossing_cos_theta(prism, c.face_exit, d, false),
+                       std::cos(2 * M_PI / WCTE_PRISM_SIDES), 1e-6));
+    }
+    {   // Direction interpolation is normalised and exact at the ends.
+        const Vec3 d0{0, 0, 1}, d1{1, 0, 0};
+        const Vec3 m = interpolate_direction(d0, d1, 0.5);
+        const Vec3 e = interpolate_direction(d0, d1, 1.0);
+        check("direction interpolation: unit length, exact at t=1",
+              near(std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z), 1.0) && near(e.x, 1.0) &&
+                  near(e.z, 0.0));
+    }
+
     std::cout << (failures ? "Self-test FAILED: " : "Self-test passed: ") << failures
               << " failure(s)\n";
     return failures ? 1 : 0;
@@ -332,11 +393,24 @@ int main(int argc, char** argv) {
     Int_t evt, trk, parent, pdg, step;
     Float_t x_cm, y_cm, z_cm, t_ns;
     Float_t post_x_cm, post_y_cm, post_z_cm, post_t_ns;
+    Float_t dir_x, dir_y, dir_z, post_dir_x, post_dir_y, post_dir_z;
+    Float_t ke_MeV, post_ke_MeV, step_length_cm;
 
     tree->SetBranchStatus("*", false);
     for (const char* b : {"evt", "trk", "parent", "pdg", "step", "x_cm", "y_cm", "z_cm", "t_ns",
-                          "post_x_cm", "post_y_cm", "post_z_cm", "post_t_ns"})
+                          "post_x_cm", "post_y_cm", "post_z_cm", "post_t_ns", "dir_x", "dir_y",
+                          "dir_z", "post_dir_x", "post_dir_y", "post_dir_z", "ke_MeV",
+                          "post_ke_MeV", "step_length_cm"})
         tree->SetBranchStatus(b, true);
+    tree->SetBranchAddress("dir_x", &dir_x);
+    tree->SetBranchAddress("dir_y", &dir_y);
+    tree->SetBranchAddress("dir_z", &dir_z);
+    tree->SetBranchAddress("post_dir_x", &post_dir_x);
+    tree->SetBranchAddress("post_dir_y", &post_dir_y);
+    tree->SetBranchAddress("post_dir_z", &post_dir_z);
+    tree->SetBranchAddress("ke_MeV", &ke_MeV);
+    tree->SetBranchAddress("post_ke_MeV", &post_ke_MeV);
+    tree->SetBranchAddress("step_length_cm", &step_length_cm);
     tree->SetBranchAddress("evt", &evt);
     tree->SetBranchAddress("trk", &trk);
     tree->SetBranchAddress("parent", &parent);
@@ -372,30 +446,45 @@ int main(int argc, char** argv) {
         }
 
         const Vec3 p0{x_cm, y_cm, z_cm}, p1{post_x_cm, post_y_cm, post_z_cm};
+        const Vec3 d0{dir_x, dir_y, dir_z}, d1{post_dir_x, post_dir_y, post_dir_z};
+
+        // State of the track at fraction t of this step; position, time, direction
+        // and kinetic energy are interpolated linearly (direction re-normalised).
+        auto make_point = [&](double t, int face, bool is_entry) {
+            const Vec3 p = lerp(p0, p1, t);
+            const Vec3 d = interpolate_direction(d0, d1, t);
+            Point pt;
+            pt.x = static_cast<float>(p.x);
+            pt.y = static_cast<float>(p.y);
+            pt.z = static_cast<float>(p.z);
+            pt.t = static_cast<float>(t_ns + t * (post_t_ns - t_ns));
+            pt.dx = static_cast<float>(d.x);
+            pt.dy = static_cast<float>(d.y);
+            pt.dz = static_cast<float>(d.z);
+            pt.ke = static_cast<float>(ke_MeV + t * (post_ke_MeV - ke_MeV));
+            pt.cos_theta = crossing_cos_theta(prism, face, d, is_entry);
+            pt.face = face;
+            return pt;
+        };
 
         if (step < ev.first_step) {
             ev.first_step = step;
-            ev.start = {x_cm, y_cm, z_cm, t_ns, -1};
+            ev.start = make_point(0.0, -1, true);
         }
         if (step > ev.last_step) {
             ev.last_step = step;
-            ev.end = {post_x_cm, post_y_cm, post_z_cm, post_t_ns, -1};
+            ev.end = make_point(1.0, -1, false);
         }
 
         const StepCrossings c = find_crossings(prism, p0, p1, step == 1);
-        auto make_point = [&](double t, int face) {
-            const Vec3 p = lerp(p0, p1, t);
-            return Point{static_cast<float>(p.x), static_cast<float>(p.y),
-                         static_cast<float>(p.z),
-                         static_cast<float>(t_ns + t * (post_t_ns - t_ns)), face};
-        };
+        ev.length_inside += c.inside_fraction() * step_length_cm;
 
         if (c.entry) {
             ++ev.n_crossings;
             if (step < ev.entry_step) {
                 ev.entry_step = step;
                 ev.has_entry = true;
-                ev.entry = make_point(c.t_entry, c.face_entry);
+                ev.entry = make_point(c.t_entry, c.face_entry, true);
             }
         }
         if (c.exit) {
@@ -403,7 +492,7 @@ int main(int argc, char** argv) {
             if (step > ev.exit_step) {
                 ev.exit_step = step;
                 ev.has_exit = true;
-                ev.exit = make_point(c.t_exit, c.face_exit);
+                ev.exit = make_point(c.t_exit, c.face_exit, false);
             }
         }
         if (verbose && (c.entry || c.exit)) {
@@ -418,7 +507,7 @@ int main(int argc, char** argv) {
         std::cerr << "Cannot create " << output_file << '\n';
         return 1;
     }
-    TTree out("EntryExit", "Primary entry/exit points on the WCTE 16-gon prism (cm, ns)");
+    TTree out("EntryExit", "Primary entry/exit points on the WCTE 16-gon prism (cm, ns, MeV)");
 
     Int_t o_evt, o_pdg, o_entry_face, o_exit_face, o_n_crossings;
     Bool_t o_has_entry, o_has_exit;
@@ -441,6 +530,20 @@ int main(int argc, char** argv) {
     out.Branch("exit_face", &o_exit_face, "exit_face/I");
     out.Branch("n_crossings", &o_n_crossings, "n_crossings/I");
 
+    Float_t o_entry_dx, o_entry_dy, o_entry_dz, o_exit_dx, o_exit_dy, o_exit_dz;
+    Float_t o_entry_ke, o_exit_ke, o_entry_cos, o_exit_cos, o_length_inside;
+    out.Branch("entry_dir_x", &o_entry_dx, "entry_dir_x/F");
+    out.Branch("entry_dir_y", &o_entry_dy, "entry_dir_y/F");
+    out.Branch("entry_dir_z", &o_entry_dz, "entry_dir_z/F");
+    out.Branch("exit_dir_x", &o_exit_dx, "exit_dir_x/F");
+    out.Branch("exit_dir_y", &o_exit_dy, "exit_dir_y/F");
+    out.Branch("exit_dir_z", &o_exit_dz, "exit_dir_z/F");
+    out.Branch("entry_ke_MeV", &o_entry_ke, "entry_ke_MeV/F");
+    out.Branch("exit_ke_MeV", &o_exit_ke, "exit_ke_MeV/F");
+    out.Branch("entry_cos_theta", &o_entry_cos, "entry_cos_theta/F");
+    out.Branch("exit_cos_theta", &o_exit_cos, "exit_cos_theta/F");
+    out.Branch("track_length_inside_cm", &o_length_inside, "track_length_inside_cm/F");
+
     long long n_entry = 0, n_exit = 0, n_none = 0;
     for (const auto& [id, ev] : events) {
         const Point& en = ev.has_entry ? ev.entry : ev.start;
@@ -454,6 +557,12 @@ int main(int argc, char** argv) {
         o_entry_face = ev.has_entry ? ev.entry.face : -1;
         o_exit_face = ev.has_exit ? ev.exit.face : -1;
         o_n_crossings = ev.n_crossings;
+        o_entry_dx = en.dx; o_entry_dy = en.dy; o_entry_dz = en.dz;
+        o_exit_dx = ex.dx;  o_exit_dy = ex.dy;  o_exit_dz = ex.dz;
+        o_entry_ke = en.ke; o_exit_ke = ex.ke;
+        o_entry_cos = en.cos_theta;  // UNDEFINED_COS (-2) for the fallback points
+        o_exit_cos = ex.cos_theta;
+        o_length_inside = static_cast<float>(ev.length_inside);
         out.Fill();
 
         n_entry += ev.has_entry;
